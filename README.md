@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://cdn.jsdelivr.net/gh/alltradingapi/alltradingapi-rust@v1.0.1/assets/hero.svg" alt="All Trading API" width="100%">
+</p>
+
 # alltradingapi
 
 Rust client for the [All Trading API](https://alltradingapi.com) — candles,

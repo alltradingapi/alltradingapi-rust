@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-11-30
+
+### Changed
+
+- Docs: added the animated hero banner to the README (shown on GitHub and on
+  the crates.io page), matching the sibling SDKs. No code changes.
+
 ## [1.0.0] - 2026-11-30
 
 Initial release — the Rust sibling of
@@ -37,4 +44,5 @@ Initial release — the Rust sibling of
 - A loopback fake-server test harness; 38 tests covering params, models,
   errors, redaction and the full client request path
 
+[1.0.1]: https://github.com/alltradingapi/alltradingapi-rust/releases/tag/v1.0.1
 [1.0.0]: https://github.com/alltradingapi/alltradingapi-rust/releases/tag/v1.0.0

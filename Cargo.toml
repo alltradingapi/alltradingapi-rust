@@ -1,6 +1,6 @@
 [package]
 name = "alltradingapi"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.74"
 description = "Quotex candles, assets, saved candles, candle history, chart images and trade result checks for the All Trading API."
