@@ -1,6 +1,8 @@
 //! Small shared helpers. Kept dependency-free and boring on purpose.
 #![allow(dead_code)]
 
+use crate::brokers::BrokerName;
+
 pub const REDACTED: &str = "***";
 
 /// Return `url` with every credential removed or replaced by `***`.
@@ -84,6 +86,16 @@ pub fn is_valid_asset(asset: &str) -> bool {
     let a = normalize_asset(asset);
     let len = a.chars().count();
     (2..=40).contains(&len) && a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// True when `asset` matches the symbol rule of `broker`.
+pub fn is_valid_asset_for(broker: BrokerName, asset: &str) -> bool {
+    let a = normalize_asset(asset);
+    match broker {
+        BrokerName::Quotex => is_valid_asset(a),
+        BrokerName::Pocket => is_valid_asset(a.strip_prefix('#').unwrap_or(a)),
+        BrokerName::Binolla => !a.starts_with('.') && is_valid_asset(&a.replace('.', "_")),
+    }
 }
 
 /// True for `HH:MM` / `HH:MM:SS` clock strings.

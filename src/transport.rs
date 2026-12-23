@@ -9,6 +9,8 @@
 //!   transient socket errors; honours `Retry-After`.
 //! - GET retries freely (idempotent); POST retries at most once and only on 5xx.
 //! - Response size cap (32 MiB) so a hostile response cannot exhaust memory.
+//! - Every request carries a User-Agent: a random real-browser one, or the
+//!   fixed one set on the builder.
 //! - API keys are redacted from URLs in errors, always.
 
 use std::collections::HashMap;
@@ -77,6 +79,7 @@ pub struct TransportOptions {
     pub max_retries: u32,
     pub backoff_factor: f64,
     pub retry_statuses: Vec<u16>,
+    /// Fixed User-Agent; `None` sends a random real-browser one per request.
     pub user_agent: Option<String>,
 }
 
@@ -100,6 +103,7 @@ pub struct Transport {
     pub max_retries: u32,
     pub backoff_factor: f64,
     pub retry_statuses: Vec<u16>,
+    /// The fixed User-Agent; empty when a browser one is picked per request.
     pub user_agent: String,
     agent: ureq::Agent,
 }
@@ -117,12 +121,6 @@ impl Transport {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs_f64(opts.connect_timeout.max(0.0)))
             .max_idle_connections_per_host(config::CONNECTION_POOL_SIZE)
-            .user_agent(
-                opts.user_agent
-                    .clone()
-                    .unwrap_or_else(|| format!("alltradingapi-rust/{}", config::VERSION))
-                    .as_str(),
-            )
             .build();
 
         Ok(Transport {
@@ -131,9 +129,7 @@ impl Transport {
             max_retries: opts.max_retries,
             backoff_factor: opts.backoff_factor.max(0.0),
             retry_statuses: opts.retry_statuses,
-            user_agent: opts
-                .user_agent
-                .unwrap_or_else(|| format!("alltradingapi-rust/{}", config::VERSION)),
+            user_agent: opts.user_agent.unwrap_or_default(),
             agent,
         })
     }
@@ -149,6 +145,19 @@ impl Transport {
         path: &str,
         params: &[QueryParam],
         headers: &[(String, String)],
+        timeout: Option<f64>,
+    ) -> Result<Response, Error> {
+        self.send(method, path, params, headers, None, timeout)
+    }
+
+    /// Like [`Transport::request`], with an optional request body.
+    pub fn send(
+        &self,
+        method: &str,
+        path: &str,
+        params: &[QueryParam],
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
         timeout: Option<f64>,
     ) -> Result<Response, Error> {
         let verb = method.to_ascii_uppercase();
@@ -170,6 +179,7 @@ impl Transport {
                 .agent
                 .request(&verb, &url)
                 .timeout(read_timeout)
+                .set("User-Agent", self.pick_user_agent())
                 .set("Accept", "application/json, image/png, */*")
                 .set("Accept-Language", "en-US,en;q=0.9");
             for (k, v) in params {
@@ -179,25 +189,37 @@ impl Transport {
                 req = req.set(k, v);
             }
 
-            match req.call() {
+            let sent = match body {
+                Some(bytes) => {
+                    if !req.has("content-type") {
+                        req = req.set("Content-Type", "application/octet-stream");
+                    }
+                    req.send_bytes(bytes)
+                }
+                None => req.call(),
+            };
+            match sent {
                 Ok(resp) => {
                     let response = read_response(resp, &redacted, started)?;
                     return Ok(response);
                 }
                 Err(ureq::Error::Status(status, resp)) => {
                     let response = read_response(resp, &redacted, started)?;
-                    if self.should_retry_status(&verb, status, attempt, post_retries_used) {
+                    let error = error_from_response(
+                        status,
+                        response.content(),
+                        &redacted,
+                        &response.headers,
+                    );
+                    if !error.is_maintenance()
+                        && self.should_retry_status(&verb, status, attempt, post_retries_used)
+                    {
                         post_retries_used += 1;
                         last_error = None;
                         self.sleep_backoff(attempt, response.header("retry-after"));
                         continue;
                     }
-                    return Err(error_from_response(
-                        status,
-                        response.content(),
-                        &redacted,
-                        &response.headers,
-                    ));
+                    return Err(error);
                 }
                 Err(ureq::Error::Transport(transport)) => {
                     let err = self.network_error(&transport, &redacted);
@@ -217,6 +239,14 @@ impl Transport {
             Error::server(format!("Request failed after {max_attempts} attempts."))
                 .with_context(ErrorContext::default().with_url(Some(&redacted)))
         }))
+    }
+
+    fn pick_user_agent(&self) -> &str {
+        if !self.user_agent.is_empty() {
+            return &self.user_agent;
+        }
+        let pool = config::BROWSER_USER_AGENTS;
+        pool[(rand01() * pool.len() as f64) as usize % pool.len()]
     }
 
     fn display_url(&self, url: &str, params: &[QueryParam]) -> String {

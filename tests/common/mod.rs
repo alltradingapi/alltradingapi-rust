@@ -19,6 +19,7 @@ pub struct RecordedRequest {
     pub query: HashMap<String, String>,
     pub raw_query: String,
     pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
 }
 
 impl RecordedRequest {
@@ -213,10 +214,8 @@ fn read_request(stream: &TcpStream) -> Option<RecordedRequest> {
             headers.insert(name, value);
         }
     }
-    if content_length > 0 {
-        let mut body = vec![0u8; content_length];
-        let _ = reader.read_exact(&mut body);
-    }
+    let mut body = vec![0u8; content_length];
+    let _ = reader.read_exact(&mut body);
 
     Some(RecordedRequest {
         method,
@@ -224,6 +223,7 @@ fn read_request(stream: &TcpStream) -> Option<RecordedRequest> {
         query,
         raw_query,
         headers,
+        body,
     })
 }
 

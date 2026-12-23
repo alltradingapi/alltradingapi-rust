@@ -44,7 +44,7 @@ pub enum ErrorKind {
     PermissionDenied,
     /// HTTP 404 — unknown route.
     NotFound,
-    /// HTTP 400 — bad/missing/unknown parameter.
+    /// HTTP 400 or 422 — bad/missing/unknown parameter.
     Validation,
     /// HTTP 429 — rate limit reached.
     RateLimit,
@@ -89,7 +89,8 @@ pub struct Error {
     pub kind: ErrorKind,
     pub message: String,
     pub context: ErrorContext,
-    /// When present on a [`ErrorKind::RateLimit`]: seconds to wait before retry.
+    /// Seconds to wait before trying again, on [`ErrorKind::RateLimit`] and
+    /// during maintenance.
     pub retry_after: Option<f64>,
     /// Extra fields used by update errors.
     pub installed: Option<String>,
@@ -147,6 +148,13 @@ impl Error {
 
     pub fn status(&self) -> Option<u16> {
         self.context.status
+    }
+
+    /// True while the API is switched off for maintenance (HTTP 503). Not
+    /// retried automatically; `retry_after` says when to try again.
+    pub fn is_maintenance(&self) -> bool {
+        self.context.status == Some(503)
+            && self.context.payload.get("maintenance") == Some(&Value::Bool(true))
     }
 
     pub fn url(&self) -> Option<&str> {
@@ -276,6 +284,10 @@ pub fn error_from_response(
             "Unknown route (404). The server exposes pretty routes only (e.g. /qx_candles); \
              direct /api/*.php URLs are blocked by design.",
         ),
+        422 => make(
+            ErrorKind::Validation,
+            "The API could not use this request (422). Check the asset symbol and values.",
+        ),
         429 => make(
             ErrorKind::RateLimit,
             "Rate limit reached (429). The SDK already honours Retry-After and retries \
@@ -288,6 +300,11 @@ pub fn error_from_response(
              The SDK retries automatically; if it persists, the feed itself is down — try \
              again shortly.",
         ),
+        503 if payload.get("maintenance") == Some(&Value::Bool(true)) => make(
+            ErrorKind::Server,
+            "The API is under maintenance (503). Try again later.",
+        )
+        .with_retry_after(retry_after),
         s if (500..=599).contains(&s) => make(
             ErrorKind::Server,
             &format!("Server error {s} from the API. The SDK retries transient 5xx automatically."),

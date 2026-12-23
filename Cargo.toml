@@ -3,14 +3,14 @@ name = "alltradingapi"
 version = "1.0.1"
 edition = "2021"
 rust-version = "1.74"
-description = "Quotex candles, assets, saved candles, candle history, chart images and trade result checks for the All Trading API."
+description = "Quotex, Pocket Option and Binolla candles, assets, saved candles, chart images, result checks, signals and market analysis for the All Trading API."
 license = "MIT"
 authors = ["All Trading API <admin@alltradingapi.com>"]
 homepage = "https://alltradingapi.com"
 repository = "https://github.com/alltradingapi/alltradingapi-rust"
 documentation = "https://docs.rs/alltradingapi"
 readme = "README.md"
-keywords = ["quotex", "trading", "candles", "market-data", "sdk"]
+keywords = ["quotex", "pocket-option", "binolla", "candles", "trading"]
 categories = ["api-bindings", "finance"]
 exclude = ["assets/*", ".github/*"]
 
@@ -31,3 +31,7 @@ path = "examples/02_candle_history.rs"
 [[example]]
 name = "charts_results"
 path = "examples/03_charts_results.rs"
+
+[[example]]
+name = "signals"
+path = "examples/04_signals.rs"

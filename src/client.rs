@@ -1,6 +1,6 @@
-//! The [`Client`] — typed access to the six v1 endpoints.
+//! The [`Client`] — typed access to every API of the service.
 //!
-//! Endpoints covered:
+//! Quotex calls live on the client itself:
 //!
 //! - [`Client::assets`]     -> `/qx_assets`     (asset data)
 //! - [`Client::candles`]    -> `/qx_candles`    (current candles)
@@ -8,6 +8,15 @@
 //! - [`Client::saved`]      -> `/qx_saved`      (saved candles)
 //! - [`Client::screenshot`] -> `/qx_ss_pro_v2`  (chart image, PNG bytes)
 //! - [`Client::result`]     -> `/qx_result`     (trade result check)
+//! - [`Client::timeframes`] -> `/qx_timeframes` (timeframes of the saved candles)
+//! - [`Client::signal`]     -> `/qx_signal`     (next-candle direction)
+//! - [`Client::future`]     -> `/qx_future`     (upcoming entries for a time window)
+//! - [`Client::check`]      -> `/qx_check`      (find the asset in a chart image)
+//! - [`Client::analyzer`]   -> `/qx_analyzer_v4` (market read; also v3, v5 and v6)
+//! - [`Client::market_trend`] -> `/qx_market_trend` (trend, support/resistance, safety)
+//!
+//! [`Client::pocket`] (Pocket Option, `/po_*`) and [`Client::binolla`]
+//! (Binolla, `/bi_*`) offer the calls those brokers have.
 //!
 //! Key resolution order (first hit wins):
 //!
@@ -24,41 +33,19 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
+use crate::brokers::{products, route, Broker, BrokerName};
 use crate::cache::TtlCache;
 use crate::config::{self, AuthMode};
 use crate::errors::{Error, ErrorContext, ErrorKind};
-use crate::models::{Asset, Candle, SavedCandles, TradeResult};
-use crate::params::{validate_params, ParamValue};
-use crate::transport::{QueryParam, Response, Transport, TransportOptions};
+use crate::models::{
+    Analysis, Asset, Candle, FutureSignals, ImageCheck, SavedCandles, TimeframeInfo, TradeResult,
+};
+use crate::params::{validate_params_for, ParamValue};
+use crate::transport::{Response, Transport, TransportOptions};
 use crate::update::UpdatePolicy;
 use crate::utils::redact_url;
 
 const CONSTRUCTOR_KEY: &str = "__constructor__";
-
-fn route(call: &str) -> Option<&'static str> {
-    Some(match call {
-        "assets" => "/qx_assets",
-        "candles" => "/qx_candles",
-        "history" => "/qx_history",
-        "saved" => "/qx_saved",
-        "screenshot" => "/qx_ss_pro_v2",
-        "result" => "/qx_result",
-        _ => return None,
-    })
-}
-
-/// Which product id (and therefore which key) each call needs.
-fn product(call: &str) -> Option<&'static str> {
-    Some(match call {
-        "assets" => "quotex-assets",
-        "candles" => "quotex-quotes",
-        "history" => "quotex-realtime",
-        "saved" => "quotex-saved",
-        "screenshot" => "quotex-screenshots",
-        "result" => "quotex-results",
-        _ => return None,
-    })
-}
 
 // ---------------------------------------------------------------------------
 // Per-call option structs
@@ -108,6 +95,26 @@ pub struct ScreenshotOptions {
     pub time: Option<String>,
     pub result: Option<String>,
     pub names: Option<String>,
+    /// Chart theme, `"1"` to `"6"`.
+    pub theme: Option<String>,
+    /// `false` hides the EMA line.
+    pub ema: Option<bool>,
+    pub ema_period: Option<i64>,
+    /// `false` hides the trend channel, `"mid"` keeps its centre line.
+    pub channel: Option<ParamValue>,
+    /// `"all"` draws every support/resistance level, `"old"` the older ones.
+    pub snr: Option<String>,
+    /// `true` draws the best chart pattern, `"all"` every one.
+    pub patterns: Option<ParamValue>,
+    /// Only this pattern, e.g. `DOUBLE_TOP`.
+    pub pattern: Option<String>,
+    /// `false` hides the pattern's target line.
+    pub ptarget: Option<bool>,
+    pub zigzag: Option<bool>,
+    pub zz_depth: Option<i64>,
+    pub zz_deviation: Option<f64>,
+    pub zz_backstep: Option<i64>,
+    pub zzf: Option<f64>,
     pub api_key: Option<String>,
 }
 
@@ -116,6 +123,8 @@ pub struct ScreenshotOptions {
 pub struct ResultOptions {
     pub time: String,
     pub direction: String,
+    /// `YYYY-MM-DD`; looks up an older day in the saved candles.
+    pub date: Option<String>,
     pub timeframe: Option<String>,
     pub timezone: Option<String>,
     pub mtg: Option<i64>,
@@ -132,11 +141,104 @@ impl ResultOptions {
     }
 }
 
+/// Options for [`Client::signal`].
+#[derive(Clone, Debug, Default)]
+pub struct SignalOptions {
+    pub timeframe: Option<String>,
+    pub timezone: Option<String>,
+    pub api_key: Option<String>,
+}
+
+/// Which analyzer to ask. Each version has its own key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnalyzerVersion {
+    /// Takes only `timeframe` and `timezone`.
+    V3,
+    #[default]
+    V4,
+    V5,
+    /// Covers a limited set of assets and names them in its error.
+    V6,
+}
+
+/// Options for [`Client::analyzer`] and [`Client::market_trend`].
+#[derive(Clone, Debug, Default)]
+pub struct AnalysisOptions {
+    pub timeframe: Option<String>,
+    pub timezone: Option<String>,
+    /// Timeframes to combine, e.g. `"1m,5m,15m"`.
+    pub timeframes: Option<String>,
+    /// `auto`, `otc` or `real`.
+    pub market_type: Option<String>,
+    pub hours: Option<i64>,
+    /// Candles to read: 50..=2000, or 60..=1500 for market trend.
+    pub count: Option<i64>,
+    /// `false` skips the backtest.
+    pub backtest: Option<bool>,
+    pub backtest_bars: Option<i64>,
+    pub all_strategies: Option<bool>,
+    /// `false` analyses the asset even while it is closed.
+    pub check_open: Option<bool>,
+    pub api_key: Option<String>,
+}
+
+/// Options for [`Client::future`] (`start_time` and `end_time` are required).
+#[derive(Clone, Debug, Default)]
+pub struct FutureOptions {
+    /// Start of the window, 24-hour `HH:MM`.
+    pub start_time: String,
+    /// End of the window, 24-hour `HH:MM`.
+    pub end_time: String,
+    /// Up to 20 symbols; empty uses the server's default.
+    pub assets: Vec<String>,
+    pub timezone: Option<String>,
+    pub timeframe: Option<String>,
+    /// Days of history to learn from (default 3).
+    pub days: Option<i64>,
+    /// `blackout`, `flow` or `normal`.
+    pub mode: Option<String>,
+    /// Lowest hit rate to accept (default 50).
+    pub min_percentage: Option<f64>,
+    pub filter: Option<i64>,
+    pub separate: Option<i64>,
+    /// `today`, `preday` or `preday2`.
+    pub data_type: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub adb_percentage: Option<f64>,
+    /// Backtest over `start_date`..`end_date` (`normal` mode only).
+    pub advance_backtest: Option<bool>,
+    /// Needs `adb_percentage`.
+    pub remove_duplicate: Option<bool>,
+    pub api_key: Option<String>,
+}
+
+impl FutureOptions {
+    pub fn new(start_time: impl Into<String>, end_time: impl Into<String>) -> Self {
+        FutureOptions {
+            start_time: start_time.into(),
+            end_time: end_time.into(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Options for [`Client::scan`].
 #[derive(Clone, Debug, Default)]
-pub struct ScanOptions {
+pub struct ScanOptions<T = CandleOptions> {
     pub concurrency: Option<usize>,
-    pub candles: CandleOptions,
+    pub candles: T,
+}
+
+/// Per-request settings of [`Client::call`].
+#[derive(Default)]
+struct CallOptions<'a> {
+    api_key: Option<&'a str>,
+    /// Always applies.
+    timeout: Option<f64>,
+    /// Applies only when the client has no timeout of its own.
+    slow: Option<f64>,
+    body: Option<&'a [u8]>,
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +280,7 @@ impl ClientBuilder {
         self.base_url = Some(url.into());
         self
     }
-    /// Read timeout in seconds.
+    /// Read timeout in seconds (default 30, longer for calls known to be slow).
     pub fn timeout(mut self, seconds: f64) -> Self {
         self.read_timeout = Some(seconds);
         self
@@ -200,6 +302,7 @@ impl ClientBuilder {
         self.retry_statuses = Some(statuses);
         self
     }
+    /// Send this User-Agent instead of a random real-browser one per request.
     pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
         self.user_agent = Some(ua.into());
         self
@@ -258,7 +361,7 @@ impl ClientBuilder {
         Ok(Client {
             keys,
             auth_mode,
-            read_timeout: self.read_timeout.unwrap_or(config::DEFAULT_TIMEOUT),
+            read_timeout: self.read_timeout,
             cache: Mutex::new(TtlCache::new(cache_ttl)),
             max_concurrency: self
                 .max_concurrency
@@ -273,11 +376,11 @@ impl ClientBuilder {
 // Client
 // ---------------------------------------------------------------------------
 
-/// Typed access to the six v1 endpoints of the All Trading API.
+/// Typed access to the All Trading API.
 pub struct Client {
     keys: HashMap<String, String>,
     auth_mode: AuthMode,
-    read_timeout: f64,
+    read_timeout: Option<f64>,
     cache: Mutex<TtlCache>,
     max_concurrency: usize,
     transport: Transport,
@@ -306,74 +409,87 @@ impl Client {
         }
     }
 
+    /// Pocket Option (`/po_*`).
+    pub fn pocket(&self) -> Broker<'_> {
+        Broker::new(self, BrokerName::Pocket)
+    }
+
+    /// Binolla (`/bi_*`).
+    pub fn binolla(&self) -> Broker<'_> {
+        Broker::new(self, BrokerName::Binolla)
+    }
+
     // ------------------------------------------------------------------
     // Key resolution
     // ------------------------------------------------------------------
-    fn resolve_key(&self, call: &str, api_key: Option<&str>) -> Result<String, Error> {
-        if let Some(key) = api_key {
-            if !key.is_empty() {
-                return Ok(key.to_string());
-            }
+    fn resolve_key(
+        &self,
+        broker: BrokerName,
+        call: &str,
+        api_key: Option<&str>,
+    ) -> Result<String, Error> {
+        if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+            return Ok(key.to_string());
         }
-        let prod = product(call);
-        if let Some(p) = prod {
-            if let Some(key) = self.keys.get(p) {
+        let wanted = products(broker, call);
+        let names = wanted.iter().map(String::as_str);
+        for name in names.chain(["default", CONSTRUCTOR_KEY]) {
+            if let Some(key) = self.keys.get(name) {
                 return Ok(key.clone());
             }
         }
-        if let Some(key) = self.keys.get("default") {
-            return Ok(key.clone());
-        }
-        if let Some(key) = self.keys.get(CONSTRUCTOR_KEY) {
-            return Ok(key.clone());
-        }
-        if let Ok(env_default) = std::env::var(config::ENV_API_KEY) {
-            if !env_default.is_empty() {
-                return Ok(env_default);
+        let env_names: Vec<String> = wanted
+            .iter()
+            .map(|p| {
+                let upper = p.to_ascii_uppercase().replace('-', "_");
+                format!("{}{upper}", config::ENV_KEY_PREFIX)
+            })
+            .collect();
+        for name in std::iter::once(config::ENV_API_KEY).chain(env_names.iter().map(String::as_str))
+        {
+            if let Some(key) = std::env::var(name).ok().filter(|k| !k.is_empty()) {
+                return Ok(key);
             }
         }
-        if let Some(p) = prod {
-            let env_name = format!(
-                "{}{}",
-                config::ENV_KEY_PREFIX,
-                p.to_ascii_uppercase().replace('-', "_")
-            );
-            if let Ok(env_product) = std::env::var(&env_name) {
-                if !env_product.is_empty() {
-                    return Ok(env_product);
-                }
-            }
-        }
-        let prod_label = prod.unwrap_or("default");
         Err(Error::authentication(format!(
             "No API key available for '{call}'. Pass api_key=..., build the client with \
-             .key(\"{prod_label}\", \"ap_...\"), or set the environment variable ATA_API_KEY \
-             (or ATA_KEY_{}). Each product needs its own key from https://alltradingapi.com.",
-            prod_label.to_ascii_uppercase().replace('-', "_")
+             .key(\"{}\", \"ap_...\"), or set the environment variable ATA_API_KEY \
+             (or {}). Each product needs its own key from https://alltradingapi.com.",
+            wanted.first().map(String::as_str).unwrap_or("default"),
+            env_names
+                .first()
+                .map(String::as_str)
+                .unwrap_or("ATA_KEY_<PRODUCT>")
         )))
     }
 
-    fn request(
+    /// Validate `params`, resolve the key and send one request.
+    fn call(
         &self,
+        broker: BrokerName,
         call: &str,
-        params: Vec<QueryParam>,
-        api_key: Option<&str>,
-        timeout: Option<f64>,
+        params: &[(&str, ParamValue)],
+        options: CallOptions<'_>,
     ) -> Result<Response, Error> {
-        let key = self.resolve_key(call, api_key)?;
+        let mut query = validate_params_for(broker, call, params)?;
+        let path = route(broker, call)
+            .ok_or_else(|| Error::configuration(format!("Unknown endpoint '{call}'.")))?;
+        let key = self.resolve_key(broker, call, options.api_key)?;
         let mut headers: Vec<(String, String)> = Vec::new();
-        let mut query = params;
         match self.auth_mode {
             AuthMode::Bearer => {
                 headers.push(("Authorization".to_string(), format!("Bearer {key}")))
             }
             AuthMode::Query => query.push(("key".to_string(), key)),
         }
-        let path = route(call)
-            .ok_or_else(|| Error::configuration(format!("Unknown endpoint '{call}'.")))?;
-        let effective = timeout.or(Some(self.read_timeout));
+        let method = if options.body.is_some() {
+            "POST"
+        } else {
+            "GET"
+        };
+        let timeout = options.timeout.or(self.read_timeout).or(options.slow);
         self.transport
-            .request("GET", path, &query, &headers, effective)
+            .send(method, &path, &query, &headers, options.body, timeout)
     }
 
     // ------------------------------------------------------------------
@@ -381,46 +497,48 @@ impl Client {
     // ------------------------------------------------------------------
     /// List every tradable asset with open/closed state and payouts.
     pub fn assets(&self, options: AssetsOptions) -> Result<Vec<Asset>, Error> {
-        let params = validate_params("assets", &[("account", ParamValue::from(options.account))])?;
-        let cache_key = format!(
-            "assets\u{0}{:?}\u{0}{}\u{0}{:?}",
-            params, options.refresh, self.auth_mode
-        );
-        let payload = self.cached_json(
-            &cache_key,
-            "assets",
+        self.get_assets(
+            BrokerName::Quotex,
+            &[("account", options.account.into())],
+            options.only_open,
             options.refresh,
-            params,
             options.api_key.as_deref(),
-        )?;
+        )
+    }
+
+    pub(crate) fn get_assets(
+        &self,
+        broker: BrokerName,
+        params: &[(&str, ParamValue)],
+        only_open: bool,
+        refresh: bool,
+        api_key: Option<&str>,
+    ) -> Result<Vec<Asset>, Error> {
+        let cache_key = format!("{}\u{0}assets\u{0}{params:?}", broker.as_str());
+        let cached = if refresh {
+            None
+        } else {
+            self.cache.lock().ok().and_then(|mut c| c.get(&cache_key))
+        };
+        let payload: Value = match cached {
+            Some(hit) => hit,
+            None => {
+                let options = CallOptions {
+                    api_key,
+                    ..Default::default()
+                };
+                let fresh = self.call(broker, "assets", params, options)?.json()?;
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.put(cache_key, fresh.clone());
+                }
+                fresh
+            }
+        };
         let mut assets = Asset::from_rows(&payload);
-        if options.only_open {
+        if only_open {
             assets.retain(|a| a.is_open());
         }
         Ok(assets)
-    }
-
-    fn cached_json(
-        &self,
-        cache_key: &str,
-        call: &str,
-        refresh: bool,
-        params: Vec<QueryParam>,
-        api_key: Option<&str>,
-    ) -> Result<Value, Error> {
-        if !refresh {
-            if let Ok(mut cache) = self.cache.lock() {
-                if let Some(hit) = cache.get(cache_key) {
-                    return Ok(hit);
-                }
-            }
-        }
-        let response = self.request(call, params, api_key, None)?;
-        let payload = response.json()?;
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.put(cache_key.to_string(), payload.clone());
-        }
-        Ok(payload)
     }
 
     // ------------------------------------------------------------------
@@ -442,24 +560,40 @@ impl Client {
         asset: &str,
         options: CandleOptions,
     ) -> Result<Vec<Candle>, Error> {
-        let params = validate_params(
+        self.get_candles(
+            BrokerName::Quotex,
             call,
             &[
-                ("asset", ParamValue::from(asset)),
-                ("account", ParamValue::from(options.account)),
-                ("hours", ParamValue::from(options.hours)),
-                ("timeframe", ParamValue::from(options.timeframe.clone())),
-                ("timezone", ParamValue::from(options.timezone.clone())),
-                ("offset", ParamValue::from(options.offset)),
-                ("timestamp", ParamValue::from(options.timestamp)),
-                ("timeout", ParamValue::from(options.timeout)),
-                ("verbose_logging", ParamValue::from(options.verbose_logging)),
-                ("period", ParamValue::from(options.period)),
+                ("asset", asset.into()),
+                ("account", options.account.into()),
+                ("hours", options.hours.into()),
+                ("timeframe", options.timeframe.into()),
+                ("timezone", options.timezone.into()),
+                ("offset", options.offset.into()),
+                ("timestamp", options.timestamp.into()),
+                ("timeout", options.timeout.into()),
+                ("verbose_logging", options.verbose_logging.into()),
+                ("period", options.period.into()),
             ],
-        )?;
-        let timeout = effective_timeout(options.timeout);
-        let response = self.request(call, params, options.api_key.as_deref(), timeout)?;
-        let rows = response.json()?;
+            options.api_key.as_deref(),
+            effective_timeout(options.timeout),
+        )
+    }
+
+    pub(crate) fn get_candles(
+        &self,
+        broker: BrokerName,
+        call: &str,
+        params: &[(&str, ParamValue)],
+        api_key: Option<&str>,
+        timeout: Option<f64>,
+    ) -> Result<Vec<Candle>, Error> {
+        let options = CallOptions {
+            api_key,
+            timeout,
+            ..Default::default()
+        };
+        let rows = self.call(broker, call, params, options)?.json()?;
         Ok(Candle::from_rows(&rows))
     }
 
@@ -468,19 +602,50 @@ impl Client {
     // ------------------------------------------------------------------
     /// Fetch server-side saved candles (scanned from the 5s archive).
     pub fn saved(&self, asset: &str, options: SavedOptions) -> Result<SavedCandles, Error> {
-        let params = validate_params(
+        self.get_saved(BrokerName::Quotex, asset, options)
+    }
+
+    pub(crate) fn get_saved(
+        &self,
+        broker: BrokerName,
+        asset: &str,
+        options: SavedOptions,
+    ) -> Result<SavedCandles, Error> {
+        let response = self.call(
+            broker,
             "saved",
             &[
-                ("asset", ParamValue::from(asset)),
-                ("timeframe", ParamValue::from(options.timeframe.clone())),
-                ("timezone", ParamValue::from(options.timezone.clone())),
-                ("count", ParamValue::from(options.count)),
-                ("raw", ParamValue::from(options.raw)),
-                ("nocache", ParamValue::from(options.nocache)),
+                ("asset", asset.into()),
+                ("timeframe", options.timeframe.into()),
+                ("timezone", options.timezone.into()),
+                ("count", options.count.into()),
+                ("raw", options.raw.into()),
+                ("nocache", options.nocache.into()),
             ],
+            CallOptions {
+                api_key: options.api_key.as_deref(),
+                ..Default::default()
+            },
         )?;
-        let response = self.request("saved", params, options.api_key.as_deref(), None)?;
         Ok(SavedCandles::from_payload(response.json()?))
+    }
+
+    /// List the timeframes the saved-candles API can build.
+    pub fn timeframes(&self, api_key: Option<&str>) -> Result<Vec<TimeframeInfo>, Error> {
+        self.get_timeframes(BrokerName::Quotex, api_key)
+    }
+
+    pub(crate) fn get_timeframes(
+        &self,
+        broker: BrokerName,
+        api_key: Option<&str>,
+    ) -> Result<Vec<TimeframeInfo>, Error> {
+        let options = CallOptions {
+            api_key,
+            ..Default::default()
+        };
+        let payload = self.call(broker, "timeframes", &[], options)?.json()?;
+        Ok(TimeframeInfo::from_payload(&payload))
     }
 
     // ------------------------------------------------------------------
@@ -488,25 +653,52 @@ impl Client {
     // ------------------------------------------------------------------
     /// Download a chart screenshot (PNG bytes) for `asset`.
     pub fn screenshot(&self, asset: &str, options: ScreenshotOptions) -> Result<Vec<u8>, Error> {
-        let params = validate_params(
+        self.get_screenshot(BrokerName::Quotex, asset, options)
+    }
+
+    pub(crate) fn get_screenshot(
+        &self,
+        broker: BrokerName,
+        asset: &str,
+        options: ScreenshotOptions,
+    ) -> Result<Vec<u8>, Error> {
+        let response = self.call(
+            broker,
             "screenshot",
             &[
-                ("asset", ParamValue::from(asset)),
-                ("timeframe", ParamValue::from(options.timeframe.clone())),
-                ("timezone", ParamValue::from(options.timezone.clone())),
-                ("time", ParamValue::from(options.time.clone())),
-                ("result", ParamValue::from(options.result.clone())),
-                ("names", ParamValue::from(options.names.clone())),
+                ("asset", asset.into()),
+                ("timeframe", options.timeframe.into()),
+                ("timezone", options.timezone.into()),
+                ("time", options.time.into()),
+                ("result", options.result.into()),
+                ("names", options.names.into()),
+                ("theme", options.theme.into()),
+                ("ema", options.ema.into()),
+                ("ema_period", options.ema_period.into()),
+                ("channel", options.channel.into()),
+                ("snr", options.snr.into()),
+                ("patterns", options.patterns.into()),
+                ("pattern", options.pattern.into()),
+                ("ptarget", options.ptarget.into()),
+                ("zigzag", options.zigzag.into()),
+                ("zz_depth", options.zz_depth.into()),
+                ("zz_deviation", options.zz_deviation.into()),
+                ("zz_backstep", options.zz_backstep.into()),
+                ("zzf", options.zzf.into()),
             ],
+            CallOptions {
+                api_key: options.api_key.as_deref(),
+                ..Default::default()
+            },
         )?;
-        let response = self.request("screenshot", params, options.api_key.as_deref(), None)?;
         if !response.content_type().starts_with("image/") {
             let url = redact_url(Some(&response.url)).unwrap_or_else(|| response.url.clone());
             return Err(Error::new(
                 ErrorKind::All,
                 format!(
-                    "Expected an image from /qx_ss_pro_v2 but got Content-Type '{}' (status {}). \
+                    "Expected an image from {} but got Content-Type '{}' (status {}). \
                      The server may have returned an error; check the asset/time parameter values.",
+                    route(broker, "screenshot").unwrap_or_default(),
                     response.content_type(),
                     response.status
                 ),
@@ -525,19 +717,153 @@ impl Client {
     // ------------------------------------------------------------------
     /// Check a past trade entry (call/put at HH:MM) and its outcome(s).
     pub fn result(&self, asset: &str, options: ResultOptions) -> Result<TradeResult, Error> {
-        let params = validate_params(
+        self.get_result(BrokerName::Quotex, asset, options)
+    }
+
+    pub(crate) fn get_result(
+        &self,
+        broker: BrokerName,
+        asset: &str,
+        options: ResultOptions,
+    ) -> Result<TradeResult, Error> {
+        let response = self.call(
+            broker,
             "result",
             &[
-                ("asset", ParamValue::from(asset)),
-                ("time", ParamValue::from(options.time.clone())),
-                ("direction", ParamValue::from(options.direction.clone())),
-                ("timeframe", ParamValue::from(options.timeframe.clone())),
-                ("timezone", ParamValue::from(options.timezone.clone())),
-                ("mtg", ParamValue::from(options.mtg)),
+                ("asset", asset.into()),
+                ("date", options.date.into()),
+                ("time", options.time.into()),
+                ("direction", options.direction.into()),
+                ("timeframe", options.timeframe.into()),
+                ("timezone", options.timezone.into()),
+                ("mtg", options.mtg.into()),
             ],
+            CallOptions {
+                api_key: options.api_key.as_deref(),
+                ..Default::default()
+            },
         )?;
-        let response = self.request("result", params, options.api_key.as_deref(), None)?;
         Ok(TradeResult::new(response.json()?))
+    }
+
+    // ------------------------------------------------------------------
+    // Signals and analysis
+    // ------------------------------------------------------------------
+    /// Next-candle direction for `asset`.
+    pub fn signal(&self, asset: &str, options: SignalOptions) -> Result<Analysis, Error> {
+        let options = AnalysisOptions {
+            timeframe: options.timeframe,
+            timezone: options.timezone,
+            api_key: options.api_key,
+            ..Default::default()
+        };
+        self.get_analysis(BrokerName::Quotex, "signal", asset, options)
+    }
+
+    /// Market read for `asset`: direction, confidence and the full analysis.
+    pub fn analyzer(
+        &self,
+        asset: &str,
+        version: AnalyzerVersion,
+        options: AnalysisOptions,
+    ) -> Result<Analysis, Error> {
+        let call = match version {
+            AnalyzerVersion::V3 => "analyzer_v3",
+            AnalyzerVersion::V4 => "analyzer_v4",
+            AnalyzerVersion::V5 => "analyzer_v5",
+            AnalyzerVersion::V6 => "analyzer_v6",
+        };
+        self.get_analysis(BrokerName::Quotex, call, asset, options)
+    }
+
+    /// Trend, support/resistance zones, movement and a safety read.
+    pub fn market_trend(&self, asset: &str, options: AnalysisOptions) -> Result<Analysis, Error> {
+        self.get_analysis(BrokerName::Quotex, "market_trend", asset, options)
+    }
+
+    pub(crate) fn get_analysis(
+        &self,
+        broker: BrokerName,
+        call: &str,
+        asset: &str,
+        options: AnalysisOptions,
+    ) -> Result<Analysis, Error> {
+        let response = self.call(
+            broker,
+            call,
+            &[
+                ("asset", asset.into()),
+                ("timeframe", options.timeframe.into()),
+                ("timezone", options.timezone.into()),
+                ("timeframes", options.timeframes.into()),
+                ("market_type", options.market_type.into()),
+                ("hours", options.hours.into()),
+                ("count", options.count.into()),
+                ("backtest", options.backtest.into()),
+                ("backtest_bars", options.backtest_bars.into()),
+                ("all_strategies", options.all_strategies.into()),
+                ("check_open", options.check_open.into()),
+            ],
+            CallOptions {
+                api_key: options.api_key.as_deref(),
+                slow: Some(config::ANALYSIS_TIMEOUT),
+                ..Default::default()
+            },
+        )?;
+        Ok(Analysis::new(response.json()?))
+    }
+
+    /// Upcoming entries between two times of the day.
+    pub fn future(&self, options: FutureOptions) -> Result<FutureSignals, Error> {
+        let assets = (!options.assets.is_empty()).then(|| options.assets.join(","));
+        let response = self.call(
+            BrokerName::Quotex,
+            "future",
+            &[
+                ("start_time", options.start_time.into()),
+                ("end_time", options.end_time.into()),
+                ("asset", assets.into()),
+                ("timezone", options.timezone.into()),
+                ("timeframe", options.timeframe.into()),
+                ("days", options.days.into()),
+                ("mode", options.mode.into()),
+                ("min_percentage", options.min_percentage.into()),
+                ("filter", options.filter.into()),
+                ("separate", options.separate.into()),
+                ("data_type", options.data_type.into()),
+                ("start_date", options.start_date.into()),
+                ("end_date", options.end_date.into()),
+                ("adb_percentage", options.adb_percentage.into()),
+                ("advancebacktest", options.advance_backtest.into()),
+                ("removeduplicate", options.remove_duplicate.into()),
+            ],
+            CallOptions {
+                api_key: options.api_key.as_deref(),
+                slow: Some(config::ANALYSIS_TIMEOUT),
+                ..Default::default()
+            },
+        )?;
+        Ok(FutureSignals::from_payload(response.json()?))
+    }
+
+    /// Find the asset shown in a chart image (its bytes, 20 MiB at most).
+    ///
+    /// This can take a minute or more.
+    pub fn check(&self, image: &[u8], api_key: Option<&str>) -> Result<ImageCheck, Error> {
+        if image.is_empty() {
+            return Err(Error::validation("The image is empty."));
+        }
+        if image.len() > config::MAX_IMAGE_BYTES {
+            return Err(Error::validation("The image is larger than 20 MiB."));
+        }
+        let options = CallOptions {
+            api_key,
+            slow: Some(config::CHECK_TIMEOUT),
+            body: Some(image),
+            ..Default::default()
+        };
+        let response = self.call(BrokerName::Quotex, "check", &[], options)?;
+        Ok(ImageCheck::new(response.json()?))
     }
 
     // ------------------------------------------------------------------
@@ -550,16 +876,28 @@ impl Client {
         symbols: &[&str],
         options: ScanOptions,
     ) -> HashMap<String, Result<Vec<Candle>, Error>> {
+        self.fan_out(symbols, options.concurrency, |symbol| {
+            self.candles(symbol, options.candles.clone())
+        })
+    }
+
+    pub(crate) fn fan_out<F>(
+        &self,
+        symbols: &[&str],
+        concurrency: Option<usize>,
+        fetch: F,
+    ) -> HashMap<String, Result<Vec<Candle>, Error>>
+    where
+        F: Fn(&str) -> Result<Vec<Candle>, Error> + Sync,
+    {
         let list: Vec<String> = symbols.iter().map(|s| s.to_string()).collect();
-        let limit = options
-            .concurrency
+        let limit = concurrency
             .unwrap_or(self.max_concurrency)
             .clamp(1, self.max_concurrency)
             .min(list.len().max(1));
         let results: Mutex<HashMap<String, Result<Vec<Candle>, Error>>> =
             Mutex::new(HashMap::new());
         let index = AtomicUsize::new(0);
-        let candle_options = &options.candles;
 
         std::thread::scope(|scope| {
             for _ in 0..limit {
@@ -569,7 +907,7 @@ impl Client {
                         break;
                     }
                     let symbol = &list[current];
-                    let outcome = self.candles(symbol, candle_options.clone());
+                    let outcome = fetch(symbol);
                     if let Ok(mut map) = results.lock() {
                         map.insert(symbol.clone(), outcome);
                     }

@@ -5,8 +5,9 @@
 # alltradingapi
 
 Rust client for the [All Trading API](https://alltradingapi.com) — candles,
-assets, saved candles, candle history, chart images and trade result checks for
-Quotex. The Rust sibling of
+assets, saved candles, candle history, chart images, trade result checks,
+signals and market analysis for Quotex, Pocket Option and Binolla. The Rust
+sibling of
 [`alltradingapi-js`](https://github.com/alltradingapi/alltradingapi-js) and
 [`alltradingapi-python`](https://github.com/alltradingapi/alltradingapi-python).
 
@@ -70,10 +71,66 @@ fn main() -> Result<(), alltradingapi::Error> {
 | `ata.saved(asset)` | `/qx_saved` | saved candles from the archive |
 | `ata.screenshot(asset)` | `/qx_ss_pro_v2` | chart image as PNG bytes |
 | `ata.result(asset, opts)` | `/qx_result` | trade result check |
+| `ata.timeframes()` | `/qx_timeframes` | timeframes the saved candles come in |
+| `ata.signal(asset)` | `/qx_signal` | next-candle direction |
+| `ata.analyzer(asset, version, opts)` | `/qx_analyzer_v4` | market read; `AnalyzerVersion::V3`, `V5` or `V6` for the others |
+| `ata.market_trend(asset)` | `/qx_market_trend` | trend, support/resistance, safety |
+| `ata.future(opts)` | `/qx_future` | upcoming entries in a time window |
+| `ata.check(image)` | `/qx_check` | the asset shown in a chart image |
 
 Common options: `timeframe` (`5s`…`4h`), `timezone` (`"-3"`, `"UTC"`,
 `"Asia/Dhaka"`, …), `hours` (1–24), `count` (1–1000 for saved candles).
 Invalid values return a `ValidationError` before any request is sent.
+
+## Pocket Option and Binolla
+
+The same calls work for two more brokers, through `ata.pocket()` (`/po_*`) and
+`ata.binolla()` (`/bi_*`):
+
+```rust
+# use alltradingapi::{AnalysisOptions, BrokerCandleOptions, Client, SavedOptions};
+# fn run(ata: &Client) -> Result<(), alltradingapi::Error> {
+// Pocket Option stocks start with #
+let bars = ata.pocket().candles("#AAPL", BrokerCandleOptions::default())?;
+let saved = ata.binolla().saved("EURUSD_otc", SavedOptions::default())?;
+let read = ata.pocket().analyzer("EURUSD_otc", AnalysisOptions::default())?;
+println!("{} {} {:?}", bars.len(), saved.len(), read.side()); // Some("call"), Some("put") or None
+# Ok(())
+# }
+```
+
+They have `assets`, `candles`, `history`, `saved`, `timeframes`, `screenshot`,
+`result`, `analyzer` (v4), `market_trend` and `scan`. `signal`, `future`,
+`check` and the other analyzer versions are for Quotex only.
+
+## Signals and analysis
+
+```rust
+# use alltradingapi::{Client, FutureOptions, SignalOptions};
+# fn run(ata: &Client) -> Result<(), alltradingapi::Error> {
+let signal = ata.signal("EURUSD_otc", SignalOptions::default())?;
+if signal.success() {
+    println!("{} {} {}", signal.direction(), signal.confidence(), signal.reason());
+    println!("{}", signal.object().to_json()); // the full analysis is all there
+} else {
+    println!("{}", signal.message()); // e.g. the asset is closed
+}
+
+let window = ata.future(FutureOptions {
+    assets: vec!["EURUSD_otc".into(), "USDBDT_otc".into()],
+    ..FutureOptions::new("06:00", "08:00")
+})?;
+for entry in window.signals() {
+    println!("{} {} {}", entry.asset(), entry.entry_time(), entry.main_direction());
+}
+
+let image = std::fs::read("screenshot.png").expect("read image");
+println!("{}", ata.check(&image, None)?.asset()); // the asset shown in the image
+# Ok(())
+# }
+```
+
+A signal is a reading of past prices, not a promise about the next candle.
 
 ## Saving a chart image
 
@@ -89,6 +146,9 @@ std::fs::write("chart.png", &png).unwrap(); // real PNG, 1200x680, from the API
 # }
 ```
 
+Drawing options: `theme` (`"1"`–`"6"`), `ema`, `ema_period`, `channel`, `snr`,
+`patterns`, `pattern`, `ptarget`, `zigzag` and its `zz_*` settings.
+
 ## Result check
 
 ```rust
@@ -100,6 +160,13 @@ let outcome = ata.result("EURUSD_otc", ResultOptions {
 })?;
 println!("{:?}", outcome.result()); // TradeOutcome::Win / Lose / Refund / Pending / ...
 println!("{}", outcome.won());      // true for win / win1 / win2
+
+// an older day, looked up in the saved candles
+let older = ata.result("EURUSD_otc", ResultOptions {
+    date: Some("2026-12-01".into()),
+    ..ResultOptions::new("20:00", "call")
+})?;
+# let _ = older;
 # Ok(())
 # }
 ```
@@ -132,9 +199,26 @@ Keys are sent as a bearer header by default. Resolution order:
 3. `Client::builder().key("default", "ap_...")`
 4. `Client::builder().api_key("ap_...")`
 5. `ATA_API_KEY` environment variable
-6. per-product `ATA_KEY_QUOTEX_QUOTES`, `ATA_KEY_QUOTEX_ASSETS`, etc.
+6. per-product `ATA_KEY_QUOTEX_QUOTES`, `ATA_KEY_POCKET_SAVED`, etc.
+
+Product ids are the broker name plus the API: `quotex-`, `pocket-` or
+`binolla-` followed by `assets`, `quotes` (candles), `realtime` (history),
+`saved`, `timeframes`, `screenshots`, `results`, `analyzer-v4` or
+`market-trend`. Quotex also has `signals`, `future`, `check`, `analyzer` (v3),
+`analyzer-v5` and `analyzer-v6`. The timeframe list also works with the
+saved-candles key.
 
 Use `.auth_mode(AuthMode::Query)` if you prefer `?key=` in the URL instead.
+
+## User-Agent
+
+Every request sends a `User-Agent` header. By default it is a real browser
+string, picked at random for each request. To send your own fixed one:
+
+```rust
+# use alltradingapi::Client;
+let ata = Client::builder().user_agent("my-app/1.0").build();
+```
 
 ## Errors and retries
 
@@ -160,10 +244,17 @@ match ata.candles("EURUSD_otc", CandleOptions::default()) {
 Every error carries `.status()`, `.message`, `.payload()` and a redacted
 `.url()`. API keys never appear in error text or URLs.
 
+While the API is switched off for maintenance (503) the error comes back at
+once, without retries: `err.is_maintenance()` is true and `err.retry_after`
+says how many seconds to wait.
+
+Requests time out after 30 seconds; analyzers get 60 and the image check 190.
+`Client::builder().timeout(..)` sets one limit for everything.
+
 ## Running locally
 
 ```
-cargo test            # 38 tests, fully offline (loopback fake server)
+cargo test            # fully offline (loopback fake server)
 cargo run --example quickstart
 ```
 
@@ -173,12 +264,13 @@ in-process loopback HTTP server in [`tests/common`](tests/common/mod.rs).
 ## More examples
 
 See the [examples/](examples/) folder: quickstart, candle history with a
-sparkline, and chart images with a concurrent scan.
+sparkline, chart images with a concurrent scan, and signals for three brokers.
 
 ## License & disclaimer
 
 MIT — see [LICENSE](LICENSE). © 2026 All Trading API.
 
-Independent, unofficial API. Not affiliated with, endorsed by, or connected to
-Quotex. Trading involves substantial risk. This SDK provides market data only —
-it cannot place trades and is not financial advice.
+Independent, unofficial API. Not affiliated with, endorsed by, or connected
+to Quotex, Pocket Option or Binolla. Trading involves substantial risk. This
+SDK provides market data and analysis only — it cannot place trades and is not
+financial advice.

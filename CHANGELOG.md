@@ -5,6 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Pocket Option and Binolla: `ata.pocket()` and `ata.binolla()` with assets, candles,
+  history, saved candles, timeframes, chart images, result checks, analyzer
+  (v4) and market trend. Each broker has its own keys.
+- New Quotex calls: `timeframes`, `signal`, `analyzer` (v3 to v6),
+  `market_trend`, `future` and `check` (find the asset in a chart image).
+- `result` takes a `date`, to check an entry on an older day.
+- Chart images: theme, EMA, trend channel, support/resistance, chart patterns
+  and zigzag options.
+- `Error::is_maintenance()` for the planned-maintenance answer.
+
+### Changed
+
+- Every request now sends a real browser User-Agent, picked at random, like the
+  other SDKs. `.user_agent(..)` still sets a fixed one.
+- Maintenance (503) is reported at once instead of being retried, and 422 is a
+  validation error.
+- Analyzer calls wait up to 60 seconds and the image check up to 190, unless
+  `.timeout(..)` is set.
+
+### Fixed
+
+- `assets` with `refresh` now also updates the cached list.
+
 ## [1.0.1] - 2026-11-30
 
 ### Changed
