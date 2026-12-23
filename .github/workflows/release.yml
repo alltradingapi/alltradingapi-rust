@@ -86,7 +86,9 @@ jobs:
             exit 0
           fi
           {
-            echo "Quotex candles, assets, saved candles, candle history, chart images and trade result checks."
+            echo "Quotex, Pocket Option and Binolla market data, signals and analysis."
+            echo
+            echo "What changed: https://github.com/$GITHUB_REPOSITORY/blob/main/CHANGELOG.md"
             echo
             echo "- Blocking client on ureq, concurrent scan() helper"
             echo "- Rust 1.74+"
